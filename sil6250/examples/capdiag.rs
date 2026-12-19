@@ -10,12 +10,15 @@
 //! detect   (default) normal path: wait for the finger via cmd 0x11, then image.
 //! nodetect skip cmd 0x11: grab one image with the finger off and one with it
 //!          on, print the raw cmd 0x11 state each time, and save the images
-//!          as PGM in OUTDIR (default /tmp). Tells a broken finger poll apart
+//!          as PGM in OUTDIR, a new directory readable only by its owner
+//!          (default /tmp/capdiag-PID). Tells a broken finger poll apart
 //!          from a broken image path.
 //!
 //! Report on stdout; raw mailbox trace on stderr.
 
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -36,7 +39,9 @@ fn stats(img: &[u8; IMG_SIZE]) -> String {
 
 fn save_pgm(dir: &str, name: &str, img: &[u8; IMG_SIZE]) {
     let path = format!("{dir}/{name}.pgm");
-    match std::fs::File::create(&path) {
+    // Raw fingerprint images, written as root: never follow or reuse an
+    // existing file, and keep them private.
+    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
         Ok(mut f) => {
             let _ = write!(f, "P5\n{IMG_W} {IMG_H}\n255\n");
             let _ = f.write_all(img);
@@ -61,7 +66,15 @@ fn main() {
     let dev = args.next().unwrap_or_else(|| "/dev/sil6250".into());
     let n: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(5);
     let mode = args.next().unwrap_or_else(|| "detect".into());
-    let outdir = args.next().unwrap_or_else(|| "/tmp".into());
+    let outdir = args
+        .next()
+        .unwrap_or_else(|| format!("/tmp/capdiag-{}", std::process::id()));
+    if mode == "nodetect" {
+        if let Err(err) = DirBuilder::new().mode(0o700).create(&outdir) {
+            println!("create {outdir}: ERROR {err} (it must not exist yet)");
+            std::process::exit(1);
+        }
+    }
 
     let mut e = match Engine::open(&dev) {
         Ok(e) => e,
