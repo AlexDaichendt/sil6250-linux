@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::num::NonZeroUsize;
 use std::os::unix::io::AsRawFd;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::sys::mman::{mmap, munmap, MapFlags, ProtFlags};
 
@@ -49,6 +49,10 @@ const WAIT_IRQ_DEFAULT_MS: u32 = 500;
 const XFER_IRQ_MS: u32 = 200;
 /// Stale responses `xfer` will consume while waiting for its own.
 const XFER_STALE_DRAIN: u32 = 4;
+/// Doorbell wait, before each `xfer` request, for a response nobody consumed.
+/// The line is level-high while one is staged, so this only costs time when
+/// the window is empty.
+const XFER_PRE_DRAIN_MS: u32 = 10;
 /// Doorbell wait per pending response in `drain_pending`.
 const DRAIN_IRQ_MS: u32 = 30;
 /// Growth of the sleep offset that counts as a suspend. Reading the two clocks
@@ -230,9 +234,15 @@ impl PetaicDev {
     /// over from an earlier, desynchronised session: the sensor MCU stays
     /// powered across reboots). Returns how many were discarded.
     pub fn drain_pending(&self) -> std::io::Result<u32> {
+        self.drain_staged(DRAIN_IRQ_MS, 8)
+    }
+
+    /// Acknowledge and discard up to `max` responses already staged in the
+    /// RX window, waiting `irq_ms` for each doorbell.
+    fn drain_staged(&self, irq_ms: u32, max: u32) -> std::io::Result<u32> {
         let mut rx = [0u8; 64];
         let mut n = 0;
-        while n < 8 && self.wait_irq(DRAIN_IRQ_MS).is_ok() {
+        while n < max && self.wait_irq(irq_ms).is_ok() {
             self.shm_read(&mut rx)?;
             if Self::dead_window(&rx) {
                 break;
@@ -302,57 +312,63 @@ impl PetaicDev {
         let read_len = PETAIC_READ_CHUNK_MAX & !7;
         for _ in 0..tries {
             self.check_awake()?;
+            // The RX-ready line is level-high while the EC holds a response we
+            // have not acknowledged. Anything staged before we send was never
+            // consumed (e.g. the second answer to a re-sent request): drop it,
+            // or it would pass as the answer to this request and leave the
+            // mailbox one response behind for good (the sensor MCU stays
+            // powered across reboots).
+            self.drain_staged(XFER_PRE_DRAIN_MS, XFER_STALE_DRAIN)?;
             self.shm_write(&tx[..frame_len])?;
             self.strobe_write_done()?;
-            // Wait for the EC's RX-ready doorbell rather than a fixed delay.
-            // A fixed 10 ms is not always enough (e.g. MateBook D16): the window
-            // then still holds the previous response, and re-sending on the
-            // mismatch makes the sensor answer twice, leaving the mailbox one
-            // response behind for the rest of the session (and beyond, since
-            // the sensor MCU stays powered).
-            let mut irq_ok = self.wait_irq(irq_ms).is_ok();
-            for _ in 0..=XFER_STALE_DRAIN {
+            // Wait for the doorbell rather than a fixed delay: 10 ms is not
+            // always enough (e.g. MateBook D16). Read the window only while the
+            // line says a response is staged. After a timeout it still holds
+            // the previous, already acknowledged response, which for a repeated
+            // poll carries the same cmd and would be taken for a fresh one.
+            let deadline = Instant::now() + Duration::from_millis(irq_ms as u64);
+            let mut stale = 0;
+            while stale <= XFER_STALE_DRAIN {
+                let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+                if left == 0 || self.wait_irq(left).is_err() {
+                    break; // nothing staged in time: re-send
+                }
                 self.shm_read(&mut rx[..read_len])?;
                 if self.verbose {
                     self.dump("RX", &rx[..48.min(read_len)]);
                 }
-                if !Self::dead_window(&rx[..read_len]) {
-                    // Win-style success: OutputBuffer at offset 7
-                    if rx[0] == 0x5A
-                        && rx[1] == cmd
-                        && rx[2] == 0x04
-                        && expected_rx_len > 0
-                        && 7 + expected_rx_len <= read_len
-                    {
-                        self.strobe_read_done()?;
-                        rx_buf[..expected_rx_len].copy_from_slice(&rx[7..7 + expected_rx_len]);
-                        return Ok(expected_rx_len);
-                    }
-                    if let Some(f) = parse_frame(&rx[..read_len]) {
-                        if f.cmd == cmd && f.checksum_ok {
-                            self.strobe_read_done()?;
-                            let n = f.payload.len().min(rx_buf.len());
-                            rx_buf[..n].copy_from_slice(&f.payload[..n]);
-                            return Ok(n);
-                        }
-                    }
-                    // A response to some other command is staged: consume it
-                    // and wait for ours instead of re-sending.
-                    if self.verbose {
-                        eprintln!(
-                            "[xfer] stale response for cmd 0x{:02x} (want 0x{:02x}), draining",
-                            rx[1], cmd
-                        );
-                    }
-                    self.strobe_read_done()?;
-                }
-                if !irq_ok {
-                    break; // nothing more is coming: re-send
-                }
-                irq_ok = self.wait_irq(irq_ms).is_ok();
-                if !irq_ok {
+                if Self::dead_window(&rx[..read_len]) {
                     break;
                 }
+                // Win-style success: OutputBuffer at offset 7
+                if rx[0] == 0x5A
+                    && rx[1] == cmd
+                    && rx[2] == 0x04
+                    && expected_rx_len > 0
+                    && 7 + expected_rx_len <= read_len
+                {
+                    self.strobe_read_done()?;
+                    rx_buf[..expected_rx_len].copy_from_slice(&rx[7..7 + expected_rx_len]);
+                    return Ok(expected_rx_len);
+                }
+                if let Some(f) = parse_frame(&rx[..read_len]) {
+                    if f.cmd == cmd && f.checksum_ok {
+                        self.strobe_read_done()?;
+                        let n = f.payload.len().min(rx_buf.len());
+                        rx_buf[..n].copy_from_slice(&f.payload[..n]);
+                        return Ok(n);
+                    }
+                }
+                // A response to some other command is staged: consume it and
+                // wait for ours instead of re-sending.
+                if self.verbose {
+                    eprintln!(
+                        "[xfer] stale response for cmd 0x{:02x} (want 0x{:02x}), draining",
+                        rx[1], cmd
+                    );
+                }
+                self.strobe_read_done()?;
+                stale += 1;
             }
         }
         Err(std::io::Error::from_raw_os_error(nix::libc::ETIMEDOUT))
