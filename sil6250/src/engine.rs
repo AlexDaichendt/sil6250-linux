@@ -733,6 +733,11 @@ impl Engine {
         self.shared.dev.verbose = v;
     }
 
+    /// Discard responses left staged in the mailbox by an earlier session.
+    pub fn drain_pending(&mut self) -> io::Result<u32> {
+        self.shared.dev.drain_pending()
+    }
+
     /// With verbose on: dump whole mailbox frames, not just the first 32
     /// bytes. For diagnostic tools; far too noisy for the daemon's journal.
     pub fn set_full_dump(&mut self, v: bool) {
