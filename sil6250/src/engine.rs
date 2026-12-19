@@ -182,8 +182,14 @@ const NO_DETECT: u32 = u32::MAX;
 /// 13.32 one image request (0x37) does it. Covers the window with margin.
 const POA_WINDOW: Duration = Duration::from_secs(240);
 
-/// Set once this process has sent the POA wake (one shot, success or not).
-static POA_WAKE_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set once a POA wake capture has succeeded in this process.
+static POA_WAKE_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// POA wake captures tried in this process, successful or not.
+static POA_WAKE_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A failed wake (e.g. a handshake that needs a retry) is tried again on the
+/// next capture, up to this many times, so it cannot cost more than a few
+/// seconds on a sensor that never answers.
+const POA_WAKE_MAX_TRIES: u32 = 3;
 
 const IMG_BULK0_LEN: u32 = 3109;
 const IMG_BULK0_RETRIES: u32 = 6;
@@ -587,8 +593,10 @@ fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
 // ---- finger polling --------------------------------------------------------
 
 fn poll_finger(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
-    let mut waited = 0u32;
-    while waited < timeout_ms && !dev.slept() {
+    // Count real time: one xfer can take far longer than the 40 ms pause
+    // when the sensor is slow to answer.
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    while Instant::now() < deadline && !dev.slept() {
         let mut st = [0xffu8];
         if dev
             .xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut st, 1, 2, 10)
@@ -598,14 +606,15 @@ fn poll_finger(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
             return true;
         }
         sleep(Duration::from_millis(40));
-        waited += 40;
     }
     false
 }
 
 fn poll_finger_up(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
-    let mut waited = 0u32;
-    while waited < timeout_ms && !dev.slept() {
+    // Count real time: one xfer can take far longer than the 40 ms pause
+    // when the sensor is slow to answer.
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    while Instant::now() < deadline && !dev.slept() {
         let mut st = [0xffu8];
         if dev
             .xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut st, 1, 2, 10)
@@ -615,7 +624,6 @@ fn poll_finger_up(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
             return true;
         }
         sleep(Duration::from_millis(40));
-        waited += 40;
     }
     false
 }
@@ -1055,11 +1063,15 @@ impl Engine {
 
     /// Right after a cold boot, take the sensor out of power-on-auth mode
     /// (see [`POA_WINDOW`]) with one image request whose frame is discarded.
-    /// Costs ~2 s once; does nothing later in the boot or if this process
-    /// already tried. Returns whether it sent the request.
+    /// Costs ~2 s once; does nothing later in the boot, once a wake has
+    /// succeeded in this process, or after [`POA_WAKE_MAX_TRIES`] failures.
+    /// Returns whether it sent the request.
     pub fn leave_power_on_auth(&mut self) -> bool {
         use std::sync::atomic::Ordering;
-        if since_boot() > POA_WINDOW || POA_WAKE_SENT.swap(true, Ordering::Relaxed) {
+        if since_boot() > POA_WINDOW
+            || POA_WAKE_DONE.load(Ordering::Relaxed)
+            || POA_WAKE_TRIES.fetch_add(1, Ordering::Relaxed) >= POA_WAKE_MAX_TRIES
+        {
             return false;
         }
         let t = Instant::now();
@@ -1074,6 +1086,9 @@ impl Engine {
             );
         }
         let r = self.capture_frame_nodetect();
+        if r.is_ok() {
+            POA_WAKE_DONE.store(true, Ordering::Relaxed);
+        }
         if self.shared.verbose {
             eprintln!(
                 "[engine] power-on-auth wake: {:?} after {:?}, 0x11 after: {:?}",
@@ -1103,12 +1118,14 @@ impl Engine {
     /// Fails with `ESTALE` once the system has slept since [`Engine::open`]:
     /// the sensor has lost its state, so open a new engine.
     pub fn capture_frame(&mut self, finger_ms: u32) -> io::Result<[u8; IMG_SIZE]> {
-        self.leave_power_on_auth();
         let mut img = [0u8; IMG_SIZE];
         for attempt in 0..CAPTURE_ATTEMPTS {
             if self.slept() {
                 self.session_drop();
                 return Err(slept_error());
+            }
+            if attempt == 0 {
+                self.leave_power_on_auth();
             }
             self.session_ensure()?;
             let fm = if attempt == 0 { finger_ms } else { 3000 };
