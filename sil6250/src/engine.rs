@@ -170,6 +170,8 @@ const IMG_TOTAL: usize = IMG_SIZE + IMG_CKSUM_LEN;
 const SC_RX_OFF: usize = 7; // data window offset in raw mailbox reads
 const SC_TX_MAX: usize = 480;
 const IMG_CTRL_PARAM: u8 = 0x3c;
+/// `capture_through_session` finger_ms sentinel: skip the finger-detect poll.
+const NO_DETECT: u32 = u32::MAX;
 const IMG_BULK0_LEN: u32 = 3109;
 const IMG_BULK0_RETRIES: u32 = 6;
 const IMG_CONT_RETRIES: u32 = 8;
@@ -989,7 +991,7 @@ impl Engine {
         self.shared.rec_idx = 0;
         self.shared.last_head = [0; 16];
 
-        if !poll_finger(&mut self.shared.dev, finger_ms) {
+        if finger_ms != NO_DETECT && !poll_finger(&mut self.shared.dev, finger_ms) {
             return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
         }
 
@@ -1024,6 +1026,28 @@ impl Engine {
         }
         img.copy_from_slice(&plain[..IMG_SIZE]);
         Ok(())
+    }
+
+    /// Diagnostic: request one image immediately, skipping the finger-detect
+    /// poll (cmd 0x11). Returns whatever the sensor sees right now.
+    pub fn capture_frame_nodetect(&mut self) -> io::Result<[u8; IMG_SIZE]> {
+        let mut img = [0u8; IMG_SIZE];
+        self.session_ensure()?;
+        let r = self.capture_through_session(&mut img, NO_DETECT);
+        if r.is_err() {
+            self.session_drop();
+        }
+        r.map(|()| img)
+    }
+
+    /// Diagnostic: one raw finger-state poll (cmd 0x11). `None` if no reply.
+    pub fn poll_state(&mut self) -> Option<u8> {
+        let mut st = [0xffu8];
+        self.shared
+            .dev
+            .xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut st, 1, 2, 10)
+            .ok()
+            .map(|_| st[0])
     }
 
     /// Capture one raw 5120-byte image frame.
