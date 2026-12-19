@@ -17,7 +17,8 @@ use crate::proto::{
 };
 use crate::psk;
 use crate::transport::{
-    slept_error, PetaicDev, PETAIC_READ_CHUNK_MAX, PETAIC_XFER_NO_IRQ, PETAIC_XFER_READ_ONLY,
+    since_boot, slept_error, PetaicDev, PETAIC_READ_CHUNK_MAX, PETAIC_XFER_NO_IRQ,
+    PETAIC_XFER_READ_ONLY,
 };
 
 // ---- PSK keys --------------------------------------------------------------
@@ -172,6 +173,18 @@ const SC_TX_MAX: usize = 480;
 const IMG_CTRL_PARAM: u8 = 0x3c;
 /// `capture_through_session` finger_ms sentinel: skip the finger-detect poll.
 const NO_DETECT: u32 = u32::MAX;
+
+/// After a cold boot the sensor MCU sits in its power-on-auth (POA) mode,
+/// used for fingerprint-on-power-button, for about 180 s
+/// ("POA_OS_TIMEOUT(180s)" in the firmware images bundled with the Windows
+/// driver). Meanwhile cmd 0x11 reports "no finger" even with one on the
+/// sensor. In those firmware images a capture command ends POA early; on fw
+/// 13.32 one image request (0x37) does it. Covers the window with margin.
+const POA_WINDOW: Duration = Duration::from_secs(240);
+
+/// Set once this process has sent the POA wake (one shot, success or not).
+static POA_WAKE_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const IMG_BULK0_LEN: u32 = 3109;
 const IMG_BULK0_RETRIES: u32 = 6;
 const IMG_CONT_RETRIES: u32 = 8;
@@ -1040,6 +1053,38 @@ impl Engine {
         r.map(|()| img)
     }
 
+    /// Right after a cold boot, take the sensor out of power-on-auth mode
+    /// (see [`POA_WINDOW`]) with one image request whose frame is discarded.
+    /// Costs ~2 s once; does nothing later in the boot or if this process
+    /// already tried. Returns whether it sent the request.
+    pub fn leave_power_on_auth(&mut self) -> bool {
+        use std::sync::atomic::Ordering;
+        if since_boot() > POA_WINDOW || POA_WAKE_SENT.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let t = Instant::now();
+        // Poll once first, as every cold-boot test of this path did, so the
+        // behaviour does not depend on whether verbose logging is on.
+        let before = self.poll_state();
+        if self.shared.verbose {
+            eprintln!(
+                "[engine] power-on-auth wake: {:?} since boot, 0x11 before: {:?}",
+                since_boot(),
+                before
+            );
+        }
+        let r = self.capture_frame_nodetect();
+        if self.shared.verbose {
+            eprintln!(
+                "[engine] power-on-auth wake: {:?} after {:?}, 0x11 after: {:?}",
+                r.as_ref().map(|_| ()),
+                t.elapsed(),
+                self.poll_state()
+            );
+        }
+        true
+    }
+
     /// Diagnostic: one raw finger-state poll (cmd 0x11). `None` if no reply.
     pub fn poll_state(&mut self) -> Option<u8> {
         let mut st = [0xffu8];
@@ -1058,6 +1103,7 @@ impl Engine {
     /// Fails with `ESTALE` once the system has slept since [`Engine::open`]:
     /// the sensor has lost its state, so open a new engine.
     pub fn capture_frame(&mut self, finger_ms: u32) -> io::Result<[u8; IMG_SIZE]> {
+        self.leave_power_on_auth();
         let mut img = [0u8; IMG_SIZE];
         for attempt in 0..CAPTURE_ATTEMPTS {
             if self.slept() {

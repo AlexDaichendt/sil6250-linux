@@ -58,13 +58,19 @@ const SLEPT_SLACK: Duration = Duration::from_millis(100);
 /// Time the system has spent suspended or hibernated since boot:
 /// CLOCK_BOOTTIME keeps counting across sleep, CLOCK_MONOTONIC does not.
 fn sleep_offset() -> Duration {
-    fn now(clock: nix::libc::clockid_t) -> Duration {
-        let mut ts = nix::libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // Both clocks always exist on Linux; this cannot fail.
-        unsafe { nix::libc::clock_gettime(clock, &mut ts) };
-        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-    }
-    now(nix::libc::CLOCK_BOOTTIME).saturating_sub(now(nix::libc::CLOCK_MONOTONIC))
+    since_boot().saturating_sub(clock_now(nix::libc::CLOCK_MONOTONIC))
+}
+
+fn clock_now(clock: nix::libc::clockid_t) -> Duration {
+    let mut ts = nix::libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // Both clocks always exist on Linux; this cannot fail.
+    unsafe { nix::libc::clock_gettime(clock, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// Time since boot, including time spent suspended (CLOCK_BOOTTIME).
+pub fn since_boot() -> Duration {
+    clock_now(nix::libc::CLOCK_BOOTTIME)
 }
 
 /// The error every transaction returns once the system has slept since the
