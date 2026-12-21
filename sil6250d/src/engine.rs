@@ -41,6 +41,9 @@ impl Engine {
         quality_min: f32,
         max_retry: u32,
     ) -> Option<(Frame, Box<[u8; IMG_SIZE]>)> {
+        if self.0.leave_power_on_auth() {
+            tracing::info!("sent the power-on-auth wake (first capture after boot)");
+        }
         let mut raw = Box::new([0u8; IMG_SIZE]);
         for attempt in 0..=max_retry {
             let arr = self.0.capture_frame(finger_ms).ok()?;

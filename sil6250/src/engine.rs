@@ -17,7 +17,8 @@ use crate::proto::{
 };
 use crate::psk;
 use crate::transport::{
-    slept_error, PetaicDev, PETAIC_READ_CHUNK_MAX, PETAIC_XFER_NO_IRQ, PETAIC_XFER_READ_ONLY,
+    since_boot, slept_error, PetaicDev, PETAIC_READ_CHUNK_MAX, PETAIC_XFER_NO_IRQ,
+    PETAIC_XFER_READ_ONLY,
 };
 
 // ---- PSK keys --------------------------------------------------------------
@@ -170,6 +171,26 @@ const IMG_TOTAL: usize = IMG_SIZE + IMG_CKSUM_LEN;
 const SC_RX_OFF: usize = 7; // data window offset in raw mailbox reads
 const SC_TX_MAX: usize = 480;
 const IMG_CTRL_PARAM: u8 = 0x3c;
+/// `capture_through_session` finger_ms sentinel: skip the finger-detect poll.
+const NO_DETECT: u32 = u32::MAX;
+
+/// After a cold boot the sensor MCU sits in its power-on-auth (POA) mode,
+/// used for fingerprint-on-power-button, for about 180 s
+/// ("POA_OS_TIMEOUT(180s)" in the firmware images bundled with the Windows
+/// driver). Meanwhile cmd 0x11 reports "no finger" even with one on the
+/// sensor. In those firmware images a capture command ends POA early; on fw
+/// 13.32 one image request (0x37) does it. Covers the window with margin.
+const POA_WINDOW: Duration = Duration::from_secs(240);
+
+/// Set once a POA wake capture has succeeded in this process.
+static POA_WAKE_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// POA wake captures tried in this process, successful or not.
+static POA_WAKE_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A failed wake (e.g. a handshake that needs a retry) is tried again on the
+/// next capture, up to this many times, so it cannot cost more than a few
+/// seconds on a sensor that never answers.
+const POA_WAKE_MAX_TRIES: u32 = 3;
+
 const IMG_BULK0_LEN: u32 = 3109;
 const IMG_BULK0_RETRIES: u32 = 6;
 const IMG_CONT_RETRIES: u32 = 8;
@@ -572,8 +593,10 @@ fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
 // ---- finger polling --------------------------------------------------------
 
 fn poll_finger(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
-    let mut waited = 0u32;
-    while waited < timeout_ms && !dev.slept() {
+    // Count real time: one xfer can take far longer than the 40 ms pause
+    // when the sensor is slow to answer.
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    while Instant::now() < deadline && !dev.slept() {
         let mut st = [0xffu8];
         if dev
             .xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut st, 1, 2, 10)
@@ -583,14 +606,15 @@ fn poll_finger(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
             return true;
         }
         sleep(Duration::from_millis(40));
-        waited += 40;
     }
     false
 }
 
 fn poll_finger_up(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
-    let mut waited = 0u32;
-    while waited < timeout_ms && !dev.slept() {
+    // Count real time: one xfer can take far longer than the 40 ms pause
+    // when the sensor is slow to answer.
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    while Instant::now() < deadline && !dev.slept() {
         let mut st = [0xffu8];
         if dev
             .xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut st, 1, 2, 10)
@@ -600,7 +624,6 @@ fn poll_finger_up(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
             return true;
         }
         sleep(Duration::from_millis(40));
-        waited += 40;
     }
     false
 }
@@ -731,6 +754,11 @@ impl Engine {
     pub fn set_verbose(&mut self, v: bool) {
         self.shared.verbose = v;
         self.shared.dev.verbose = v;
+    }
+
+    /// Discard responses left staged in the mailbox by an earlier session.
+    pub fn drain_pending(&mut self) -> io::Result<u32> {
+        self.shared.dev.drain_pending()
     }
 
     /// With verbose on: dump whole mailbox frames, not just the first 32
@@ -984,7 +1012,7 @@ impl Engine {
         self.shared.rec_idx = 0;
         self.shared.last_head = [0; 16];
 
-        if !poll_finger(&mut self.shared.dev, finger_ms) {
+        if finger_ms != NO_DETECT && !poll_finger(&mut self.shared.dev, finger_ms) {
             return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
         }
 
@@ -1021,6 +1049,67 @@ impl Engine {
         Ok(())
     }
 
+    /// Diagnostic: request one image immediately, skipping the finger-detect
+    /// poll (cmd 0x11). Returns whatever the sensor sees right now.
+    pub fn capture_frame_nodetect(&mut self) -> io::Result<[u8; IMG_SIZE]> {
+        let mut img = [0u8; IMG_SIZE];
+        self.session_ensure()?;
+        let r = self.capture_through_session(&mut img, NO_DETECT);
+        if r.is_err() {
+            self.session_drop();
+        }
+        r.map(|()| img)
+    }
+
+    /// Right after a cold boot, take the sensor out of power-on-auth mode
+    /// (see [`POA_WINDOW`]) with one image request whose frame is discarded.
+    /// Costs ~2 s once; does nothing later in the boot, once a wake has
+    /// succeeded in this process, or after [`POA_WAKE_MAX_TRIES`] failures.
+    /// Returns whether it sent the request.
+    pub fn leave_power_on_auth(&mut self) -> bool {
+        use std::sync::atomic::Ordering;
+        if since_boot() > POA_WINDOW
+            || POA_WAKE_DONE.load(Ordering::Relaxed)
+            || POA_WAKE_TRIES.fetch_add(1, Ordering::Relaxed) >= POA_WAKE_MAX_TRIES
+        {
+            return false;
+        }
+        let t = Instant::now();
+        // Poll once first, as every cold-boot test of this path did, so the
+        // behaviour does not depend on whether verbose logging is on.
+        let before = self.poll_state();
+        if self.shared.verbose {
+            eprintln!(
+                "[engine] power-on-auth wake: {:?} since boot, 0x11 before: {:?}",
+                since_boot(),
+                before
+            );
+        }
+        let r = self.capture_frame_nodetect();
+        if r.is_ok() {
+            POA_WAKE_DONE.store(true, Ordering::Relaxed);
+        }
+        if self.shared.verbose {
+            eprintln!(
+                "[engine] power-on-auth wake: {:?} after {:?}, 0x11 after: {:?}",
+                r.as_ref().map(|_| ()),
+                t.elapsed(),
+                self.poll_state()
+            );
+        }
+        true
+    }
+
+    /// Diagnostic: one raw finger-state poll (cmd 0x11). `None` if no reply.
+    pub fn poll_state(&mut self) -> Option<u8> {
+        let mut st = [0xffu8];
+        self.shared
+            .dev
+            .xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut st, 1, 2, 10)
+            .ok()
+            .map(|_| st[0])
+    }
+
     /// Capture one raw 5120-byte image frame.
     ///
     /// Waits up to `finger_ms` for a finger, lazily (re)establishes the TLS
@@ -1034,6 +1123,9 @@ impl Engine {
             if self.slept() {
                 self.session_drop();
                 return Err(slept_error());
+            }
+            if attempt == 0 {
+                self.leave_power_on_auth();
             }
             self.session_ensure()?;
             let fm = if attempt == 0 { finger_ms } else { 3000 };
